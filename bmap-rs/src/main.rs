@@ -1,18 +1,13 @@
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use async_compression::futures::bufread::GzipDecoder;
-use bmap_parser::{AsyncDiscarder, Bmap, Discarder, SeekForward};
+use bmap_parser::{AsyncDiscarder, Bmap, Decoder, find_bmap, resize_output_file};
 use clap::{Arg, ArgAction, Command, arg, command};
-use flate2::read::GzDecoder;
 use futures::TryStreamExt;
 use indicatif::{ProgressBar, ProgressState, ProgressStyle};
-use nix::unistd::ftruncate;
 use reqwest::{Response, Url};
 use std::ffi::OsStr;
 use std::fmt::Write;
-use std::fs::File;
-use std::io::Read;
-use std::os::unix::io::AsFd;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use tokio_util::compat::TokioAsyncReadCompatExt;
 
 #[derive(Debug)]
@@ -80,71 +75,11 @@ impl Opts {
     }
 }
 
-fn append(path: PathBuf) -> PathBuf {
-    let mut p = path.into_os_string();
-    p.push(".bmap");
-    p.into()
-}
-
-fn find_bmap(img: &Path) -> Option<PathBuf> {
-    let mut bmap = img.to_path_buf();
-    loop {
-        bmap = append(bmap);
-        if bmap.exists() {
-            return Some(bmap);
-        }
-
-        // Drop .bmap
-        bmap.set_extension("");
-        bmap.extension()?;
-        // Drop existing orignal extension part
-        bmap.set_extension("");
-    }
-}
-
 fn find_remote_bmap(mut url: Url) -> Result<Url> {
     let mut path = PathBuf::from(url.path());
     path.set_extension("bmap");
     url.set_path(path.to_str().unwrap());
     Ok(url)
-}
-
-trait ReadSeekForward: SeekForward + Read {}
-impl<T: Read + SeekForward> ReadSeekForward for T {}
-
-struct Decoder {
-    inner: Box<dyn ReadSeekForward>,
-}
-
-impl Decoder {
-    fn new<T: ReadSeekForward + 'static>(inner: T) -> Self {
-        Self {
-            inner: Box::new(inner),
-        }
-    }
-}
-
-impl Read for Decoder {
-    fn read(&mut self, data: &mut [u8]) -> std::io::Result<usize> {
-        self.inner.read(data)
-    }
-}
-
-impl SeekForward for Decoder {
-    fn seek_forward(&mut self, forward: u64) -> std::io::Result<()> {
-        self.inner.seek_forward(forward)
-    }
-}
-
-fn setup_local_input(path: &Path) -> Result<Decoder> {
-    let f = File::open(path)?;
-    match path.extension().and_then(OsStr::to_str) {
-        Some("gz") => {
-            let gz = GzDecoder::new(f);
-            Ok(Decoder::new(Discarder::new(gz)))
-        }
-        _ => Ok(Decoder::new(f)),
-    }
 }
 
 async fn setup_remote_input(url: Url) -> Result<Response> {
@@ -173,9 +108,12 @@ fn setup_spinner() -> ProgressBar {
     pb
 }
 
-fn setup_output<T: AsFd>(output: &T, bmap: &Bmap, metadata: std::fs::Metadata) -> Result<()> {
-    if metadata.is_file() {
-        ftruncate(output.as_fd(), bmap.image_size() as i64).context("Failed to truncate file")?;
+async fn resize_output_file_async(output: &tokio::fs::File, size: u64) -> Result<()> {
+    if output.metadata().await?.is_file() {
+        output
+            .set_len(size)
+            .await
+            .context("Failed to truncate file")?;
     }
     Ok(())
 }
@@ -195,23 +133,19 @@ async fn copy(c: Copy) -> Result<()> {
 
 fn copy_local_input(source: PathBuf, destination: PathBuf) -> Result<()> {
     ensure!(source.exists(), "Image file doesn't exist");
-    let bmap = find_bmap(&source).ok_or_else(|| anyhow!("Couldn't find bmap file"))?;
-    println!("Found bmap file: {}", bmap.display());
+    let bmap_path = find_bmap(&source).ok_or_else(|| anyhow!("Couldn't find bmap file"))?;
+    println!("Found bmap file: {}", bmap_path.display());
 
-    let mut b = File::open(&bmap).context("Failed to open bmap file")?;
-    let mut xml = String::new();
-    b.read_to_string(&mut xml)?;
-
-    let bmap = Bmap::from_xml(&xml)?;
+    let bmap = Bmap::from_file(&bmap_path).context("Failed to open bmap file")?;
     let output = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .open(destination)?;
 
-    setup_output(&output, &bmap, output.metadata()?)?;
+    resize_output_file(&output, bmap.image_size()).context("Failed to truncate file")?;
 
-    let mut input = setup_local_input(&source)?;
+    let mut input = Decoder::open(&source)?;
     let pb = setup_progress_bar(&bmap);
     bmap_parser::copy(&mut input, &mut pb.wrap_write(&output), &bmap)?;
     pb.finish_and_clear();
@@ -236,7 +170,7 @@ async fn copy_remote_input(source: Url, destination: PathBuf) -> Result<()> {
         .open(destination)
         .await?;
 
-    setup_output(&output, &bmap, output.metadata().await?)?;
+    resize_output_file_async(&output, bmap.image_size()).await?;
 
     let res = setup_remote_input(source).await?;
     let stream = res
@@ -268,7 +202,7 @@ fn copy_local_input_nobmap(source: PathBuf, destination: PathBuf) -> Result<()> 
         .truncate(true)
         .open(destination)?;
 
-    let mut input = setup_local_input(&source)?;
+    let mut input = Decoder::open(&source)?;
 
     let pb = setup_spinner();
     bmap_parser::copy_nobmap(&mut input, &mut pb.wrap_write(&output))?;

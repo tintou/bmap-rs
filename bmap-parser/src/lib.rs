@@ -2,6 +2,8 @@ mod bmap;
 pub use crate::bmap::*;
 mod discarder;
 pub use crate::discarder::*;
+mod image;
+pub use crate::image::*;
 use async_trait::async_trait;
 use futures::TryFutureExt;
 use futures::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, AsyncWrite, AsyncWriteExt};

@@ -1,3 +1,5 @@
+use std::io::Read;
+use std::path::Path;
 use strum::{Display, EnumDiscriminants, EnumString};
 use thiserror::Error;
 mod xml;
@@ -70,6 +72,13 @@ impl Bmap {
         xml::from_xml(xml)
     }
 
+    /// Build from a .bmap xml file on disk
+    pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self, BmapFileError> {
+        let mut xml = String::new();
+        std::fs::File::open(path)?.read_to_string(&mut xml)?;
+        Ok(Self::from_xml(&xml)?)
+    }
+
     /// Image size in bytes
     pub fn image_size(&self) -> u64 {
         self.image_size
@@ -104,6 +113,14 @@ impl Bmap {
     pub fn total_mapped_size(&self) -> u64 {
         self.block_size * self.mapped_blocks
     }
+}
+
+#[derive(Debug, Error)]
+pub enum BmapFileError {
+    #[error("Failed to read bmap file: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("Failed to parse bmap file: {0}")]
+    Parse(#[from] xml::XmlError),
 }
 
 #[derive(Clone, Debug, Error)]

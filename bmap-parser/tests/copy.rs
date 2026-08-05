@@ -1,8 +1,6 @@
-use bmap_parser::{Bmap, Discarder, SeekForward};
-use flate2::read::GzDecoder;
+use bmap_parser::{Bmap, Decoder, SeekForward};
 use sha2::{Digest, Sha256};
 use std::env;
-use std::fs::File;
 use std::io::Result as IOResult;
 use std::io::{Error, ErrorKind, Read, Write};
 use std::path::PathBuf;
@@ -118,18 +116,13 @@ fn setup_data(basename: &str) -> (Bmap, impl Read + SeekForward) {
     let mut bmapfile = datadir.clone();
     bmapfile.push(format!("{}.bmap", basename));
 
-    let mut b =
-        File::open(&bmapfile).unwrap_or_else(|_| panic!("Failed to open bmap file:{:?}", bmapfile));
-    let mut xml = String::new();
-    b.read_to_string(&mut xml).unwrap();
-    let bmap = Bmap::from_xml(&xml).unwrap();
+    let bmap = Bmap::from_file(&bmapfile)
+        .unwrap_or_else(|_| panic!("Failed to open bmap file:{:?}", bmapfile));
 
     let mut datafile = datadir.clone();
     datafile.push(format!("{}.gz", basename));
-    let g =
-        File::open(&datafile).unwrap_or_else(|_| panic!("Failed to open data file:{:?}", datafile));
-    let gz = GzDecoder::new(g);
-    let gz = Discarder::new(gz);
+    let gz = Decoder::open(&datafile)
+        .unwrap_or_else(|_| panic!("Failed to open data file:{:?}", datafile));
 
     (bmap, gz)
 }
